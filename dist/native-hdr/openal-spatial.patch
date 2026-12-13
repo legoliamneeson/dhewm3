@@ -1,0 +1,383 @@
+diff --git a/alc/alu.cpp b/alc/alu.cpp
+index 316f4bf..e159095 100644
+--- a/alc/alu.cpp
++++ b/alc/alu.cpp
+@@ -1762,6 +1762,7 @@ void CalcNonAttnVoiceParams(Voice *const voice, ContextBase const *const context
+         };
+     });
+
++    voice->objectGain = 0.0f;
+     CalcPanningAndFilters(voice, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f, drygain, wetgain, sendslots,
+         context->mParams, device);
+ }
+@@ -2062,6 +2063,15 @@ void CalcAttnVoiceParams(Voice *const voice, ContextBase const *const context) n
+     else if(distance > 0.0f)
+         spread = std::asin(props.Radius/distance) * 2.0f;
+
++    voice->objectX = tosource[0]*XScale;
++    voice->objectY = tosource[1]*YScale;
++    voice->objectZ = tosource[2]*ZScale;
++    // Leave broad emitters on the speaker bed. Retain some bed energy
++    // for distant sources without changing the game's attenuation curve.
++    auto const width = std::min(spread/std::numbers::pi_v<float>, 1.0f);
++    auto const far = std::clamp(distance/std::max(props.RefDistance, 0.1f)/16.0f, 0.0f, 1.0f);
++    voice->objectFocus = (1.0f-width)*(1.0f-0.25f*far);
++    voice->objectGain = distance > 0.0f && voice->objectFocus > 0.1f ? drygain.Base : 0.0f;
+     CalcPanningAndFilters(voice, tosource[0]*XScale, tosource[1]*YScale, tosource[2]*ZScale,
+         distance, spread, drygain, wetgain, sendslots, context->mParams, device);
+ }
+@@ -2522,6 +2532,7 @@ void DeviceBase::renderSamples(std::span<void*const> const outBuffers, unsigned
+     auto total = 0u;
+     while(auto const todo = numSamples - total)
+     {
++        objectOffset = total;
+         auto const samplesToDo = renderSamples(todo);
+
+         switch(FmtType)
+diff --git a/alc/backends/wasapi.cpp b/alc/backends/wasapi.cpp
+index 7feff50..5ced8d0 100644
+--- a/alc/backends/wasapi.cpp
++++ b/alc/backends/wasapi.cpp
+@@ -243,7 +243,12 @@ public:
+     PropVariant(const PropVariant &rhs) = delete;
+     auto operator=(const PropVariant &rhs) -> PropVariant& = delete;
+
+-    void clear() { std::ignore = PropVariantClear(&mProp); }
++    void clear()
++    {
++        // setBlob borrows stack storage for stream activation.
++        if(mProp.vt == VT_BLOB) PropVariantInit(&mProp);
++        else std::ignore = PropVariantClear(&mProp);
++    }
+
+     auto get() noexcept -> PROPVARIANT* { return &mProp; }
+
+@@ -1189,6 +1194,7 @@ struct WasapiPlayback final : BackendBase {
+         ComPtr<ISpatialAudioClient> mClient{nullptr};
+         ComPtr<ISpatialAudioObjectRenderStream> mRender{nullptr};
+         AudioObjectType mStaticMask{};
++        unsigned limit{};
+     };
+
+     void mixerProc(PlainDevice const &audio);
+@@ -1402,6 +1408,23 @@ FORCE_ALIGN void WasapiPlayback::mixerProc(SpatialDevice const &audio)
+ #endif
+
+     auto channels = std::vector<ComPtr<ISpatialAudioObject>>{};
++    auto dynamic = std::array<ComPtr<ISpatialAudioObject>,DeviceBase::MaxObjects>{};
++    mDevice.objectLimit = mResampler ? 0u : audio.limit;
++    mDevice.objects.fill({});
++    mDevice.candidates.fill({});
++    auto const cleanup = gsl::finally([this]{ mDevice.objectLimit = 0; });
++    auto reported = false;
++    auto lastSample = std::array<float,DeviceBase::MaxObjects>{};
++    auto repairedTails = 0u;
++    auto boundarySteps = 0u;
++    auto failedUpdates = 0u;
++    auto fullScale = 0u;
++    auto peakObjects = 0u;
++    auto noCapacity = 0u;
++    auto const stats = gsl::finally([&]{
++        TRACE("Spatial object summary: repaired tails {}, boundary steps {}, full-scale blocks {}, failed updates {}, peak objects {}, no-slot requests {}",
++            repairedTails, boundarySteps, fullScale, failedUpdates, peakObjects, noCapacity);
++    });
+     auto buffers = std::vector<void*>{};
+     auto resbuffers = std::vector<void*>{};
+     auto tmpbuffers = std::vector<void const*>{};
+@@ -1433,8 +1456,11 @@ FORCE_ALIGN void WasapiPlayback::mixerProc(SpatialDevice const &audio)
+                     auto const acthr = audio.mRender->ActivateSpatialAudioObject(
+                         static_cast<AudioObjectType>(id), al::out_ptr(channels.emplace_back()));
+                     if(FAILED(acthr))
+-                        ERR("Failed to get spatial audio object for channel {}: {:x}",
+-                            channels.size()-1, as_unsigned(acthr));
++                    {
++                        std::ignore = audio.mRender->EndUpdatingAudioObjects();
++                        mDevice.handleDisconnect("Spatial bed channel unavailable: {:#x}", as_unsigned(acthr));
++                        return;
++                    }
+                 }
+                 buffers.resize(channels.size());
+                 if(mResampler)
+@@ -1453,16 +1479,104 @@ FORCE_ALIGN void WasapiPlayback::mixerProc(SpatialDevice const &audio)
+             /* We have to call to get each channel's buffer individually every
+              * update, unfortunately.
+              */
+-            std::ranges::transform(channels, buffers.begin(), [](ISpatialAudioObject &obj) -> void*
++            std::ranges::transform(channels, buffers.begin(), [framesToDo](ISpatialAudioObject &obj) -> void*
+             {
+                 auto *buffer = LPBYTE{};
+                 auto size = UINT32{};
+-                std::ignore = obj.GetBuffer(&buffer, &size);
++                if(FAILED(obj.GetBuffer(&buffer, &size)) || size < framesToDo*sizeof(float))
++                    return nullptr;
+                 return buffer;
+             }, al::dereference{});
++            if(framesToDo && std::ranges::find(buffers, nullptr) != buffers.end())
++            {
++                std::ignore = audio.mRender->EndUpdatingAudioObjects();
++                mDevice.handleDisconnect("Spatial bed buffer unavailable");
++                return;
++            }
+
+             if(!mResampler)
++            {
++                // Retain object identity across quanta even when priority order changes.
++                for(unsigned i{}; i<mDevice.objectLimit; ++i)
++                {
++                    auto &slot = mDevice.objects[i];
++                    slot.buffer = nullptr;
++                    if(!slot.key) continue;
++                    for(unsigned j{}; j<mDevice.objectLimit; ++j)
++                        if(mDevice.candidates[j].key == slot.key && mDevice.candidates[j].id == slot.id)
++                        {
++                            slot = mDevice.candidates[j];
++                            mDevice.candidates[j] = {};
++                            break;
++                        }
++                        else if(j+1 == mDevice.objectLimit)
++                        {
++                            // Give a displaced voice one quantum to fade back into the bed.
++                            if(slot.retiring) slot = {};
++                            else slot.retiring = true;
++                        }
++                }
++                for(unsigned i{}; i<mDevice.objectLimit; ++i)
++                {
++                    auto &slot = mDevice.objects[i];
++                    auto &obj = dynamic[i];
++                    if(!slot.key)
++                        for(auto &candidate : mDevice.candidates)
++                            if(candidate.key) { slot = candidate; candidate = {}; break; }
++                    if(!slot.key)
++                    {
++                        if(obj) { obj->SetEndOfStream(0); obj.reset(); }
++                        continue;
++                    }
++                    if(!obj && dynamicCount)
++                    {
++                        if(SUCCEEDED(audio.mRender->ActivateSpatialAudioObject(
++                            AudioObjectType_Dynamic, al::out_ptr(obj)))) --dynamicCount;
++                        else ++failedUpdates;
++                    }
++                    if(!obj) { ++noCapacity; continue; }
++                    auto data = LPBYTE{};
++                    auto bytes = UINT32{};
++                    if(FAILED(obj->SetPosition(slot.x,slot.y,slot.z))
++                        || FAILED(obj->GetBuffer(&data,&bytes)) || bytes < framesToDo*sizeof(float))
++                    {
++                        ++failedUpdates;
++                        obj->SetEndOfStream(0);
++                        obj.reset();
++                        continue;
++                    }
++                    slot.buffer = reinterpret_cast<float*>(data);
++                    std::fill_n(slot.buffer,framesToDo,0.0f);
++                    if(!reported) { TRACE("Dynamic spatial object active"); reported = true; }
++                }
++                auto const used = std::count_if(mDevice.objects.begin(), mDevice.objects.end(),
++                    [](auto const &slot){return slot.buffer != nullptr;});
++                peakObjects = std::max(peakObjects, static_cast<unsigned>(used));
++                mDevice.candidates.fill({});
+                 mDevice.renderSamples(buffers, framesToDo);
++                // A deleted or recycled voice may never reach the stopping mixer.
++                // Smooth only a missing tail, never normal waveform transitions.
++                for(unsigned i{}; i<mDevice.objectLimit && framesToDo; ++i)
++                {
++                    auto *data = mDevice.objects[i].buffer;
++                    if(!data) { lastSample[i] = 0.0f; continue; }
++                    if(lastSample[i] != 0.0f && data[0] == 0.0f
++                        && std::all_of(data, data+framesToDo, [](float v){return v == 0.0f;}))
++                    {
++                        auto const count = std::min<UINT32>(framesToDo, 96u);
++                        for(UINT32 j{}; j<count; ++j)
++                        {
++                            auto const t = static_cast<float>(j+1)/static_cast<float>(count);
++                            data[j] = lastSample[i]*(1.0f-t)*(1.0f-t);
++                        }
++                        ++repairedTails;
++                    }
++                    if(std::abs(data[0]-lastSample[i]) > 0.35f) ++boundarySteps;
++                    if(std::any_of(data, data+framesToDo, [](float v){return std::abs(v) >= 1.0f;}))
++                        ++fullScale;
++                    lastSample[i] = data[framesToDo-1];
++                }
++            }
+             else
+             {
+                 auto dlock = std::lock_guard{mMutex};
+@@ -1504,6 +1618,8 @@ FORCE_ALIGN void WasapiPlayback::mixerProc(SpatialDevice const &audio)
+         {
+             ERR("WaitForSingleObjectEx error: {:#x}", res);
+
++            channels.clear();
++            for(auto &obj : dynamic) obj.reset();
+             hr = audio.mRender->Reset();
+             if(FAILED(hr))
+             {
+@@ -1914,6 +2030,13 @@ auto WasapiPlayback::initSpatial(DeviceHelper &helper, DeviceHandle &mmdev, Spat
+     auto streamParams = SpatialAudioObjectRenderStreamActivationParams{};
+     streamParams.ObjectFormat = &OutputType.Format;
+     streamParams.StaticObjectTypeMask = getTypeMask(mDevice.FmtChans);
++    auto capacity = UINT32{};
++    if(ConfigValueBool(mDevice.mDeviceName, "wasapi", "dynamic-objects").value_or(false)
++        && SUCCEEDED(audio.mClient->GetMaxDynamicObjectCount(&capacity)))
++        streamParams.MaxDynamicObjectCount = std::min<UINT32>({capacity, DeviceBase::MaxObjects,
++            ConfigValueU32(mDevice.mDeviceName, "wasapi", "max-dynamic-objects").value_or(DeviceBase::MaxObjects)});
++    audio.limit = streamParams.MaxDynamicObjectCount;
++    TRACE("Spatial object capacity {}, requested {}", capacity, audio.limit);
+     streamParams.Category = AudioCategory_Media;
+     streamParams.EventHandle = mNotifyEvent;
+
+diff --git a/common/numeric.hpp b/common/numeric.hpp
+index 5323e6f..120f8dc 100644
+--- a/common/numeric.hpp
++++ b/common/numeric.hpp
+@@ -175,7 +175,7 @@ auto saturating_cast(T const val) noexcept -> R
+              */
+             auto constexpr mantbits = unsigned{std::numeric_limits<T>::digits - 1};
+             auto constexpr max_exponent = unsigned{std::numeric_limits<T>::max_exponent};
+-            auto constexpr expbits = unsigned{std::bit_width(max_exponent)};
++            auto constexpr expbits = static_cast<unsigned>(std::bit_width(max_exponent));
+             /* expbias is the exponent value that encodes for 1.xxxx. This
+              * corresponds to a left-shift of 1-fpdigits (or a right-shift of
+              * fpdigits-1) for the mantissa bits. This is also the minimum
+@@ -360,7 +360,7 @@ auto saturating_round(T const val) noexcept -> R
+
+     auto constexpr mantbits = unsigned{std::numeric_limits<T>::digits - 1};
+     auto constexpr max_exponent = unsigned{std::numeric_limits<T>::max_exponent};
+-    auto constexpr expbits = unsigned{std::bit_width(max_exponent)};
++    auto constexpr expbits = static_cast<unsigned>(std::bit_width(max_exponent));
+     auto constexpr expbias = unsigned{(1<<(expbits-1)) - 1};
+     auto constexpr expoffset = unsigned{int{expbias} + std::numeric_limits<T>::digits - 1};
+     auto constexpr expmax = unsigned{std::numeric_limits<R>::digits
+diff --git a/core/cpu_caps.cpp b/core/cpu_caps.cpp
+index 3bc1e4e..4ba3094 100644
+--- a/core/cpu_caps.cpp
++++ b/core/cpu_caps.cpp
+@@ -10,6 +10,9 @@
+ #endif
+
+ #if defined(HAVE_CPUID_H)
++#ifdef _MSC_VER
++#include <intrin.h>
++#endif
+ #include <cpuid.h>
+ #elif defined(HAVE_INTRIN_H)
+ #include <intrin.h>
+diff --git a/core/device.h b/core/device.h
+index c30a03f..9952587 100644
+--- a/core/device.h
++++ b/core/device.h
+@@ -246,6 +246,19 @@ struct DeviceBase {
+
+     std::unique_ptr<Compressor> Limiter;
+
++    // Audio thread only. Candidates from one quantum own the next quantum.
++    struct ObjectVoice {
++        void const *key{};
++        unsigned id{};
++        float x{}, y{}, z{}, score{};
++        float *buffer{};
++        bool retiring{};
++    };
++    static constexpr unsigned MaxObjects{32};
++    std::array<ObjectVoice,MaxObjects> objects{}, candidates{};
++    unsigned objectLimit{}, objectOffset{};
++    alignas(16) std::array<float,BufferLineSize> objectDry{};
++
+     /* Delay buffers used to compensate for speaker distances. */
+     std::unique_ptr<DistanceComp> ChannelDelays;
+
+diff --git a/core/voice.cpp b/core/voice.cpp
+index 119cc88..4936fe6 100644
+--- a/core/voice.cpp
++++ b/core/voice.cpp
+@@ -979,9 +979,66 @@ auto DoMix(Voice &voice, Voice::State const vstate, unsigned const numSends, uns
+         auto const FilterBuf = std::span{device.FilteredData};
+         {
+             auto &parms = chandata->mDryParams;
+-            auto const samples = DoFilters(parms.LowPass, parms.HighPass, FilterBuf, samplespan,
++            auto samples = DoFilters(parms.LowPass, parms.HighPass, FilterBuf, samplespan,
+                 voice.mDirect.FilterActive);
+
++            if(device.objectLimit && voice.mFmtChannels == FmtChannels::Mono && !voice.mDuplicateMono)
++            {
++                auto const id = voice.mSourceID.load(std::memory_order_relaxed);
++                auto const active = id && vstate == Voice::Playing && voice.objectGain > 0.0001f;
++                auto *dst = static_cast<float*>(nullptr);
++                auto retiring = false;
++                auto *lowest = &device.candidates[0];
++                for(unsigned i{}; i < device.objectLimit; ++i)
++                {
++                    auto &slot = device.objects[i];
++                    // OpenAL clears the ID before mixing the final stop ramp.
++                    if(slot.key == &voice && (slot.id == id
++                        || (!id && vstate == Voice::Stopping && voice.objectMix > 0.0f)))
++                    {
++                        dst = slot.buffer;
++                        retiring = slot.retiring;
++                    }
++                    auto &candidate = device.candidates[i];
++                    if(candidate.key == &voice) { lowest = &candidate; break; }
++                    if(candidate.score < lowest->score) lowest = &candidate;
++                }
++                // Favor audible, elevated sources and avoid swapping on small gain changes.
++                auto peak = 0.0f;
++                for(auto sample : samples) peak = std::max(peak, std::abs(sample));
++                // Fast attack and 120 ms release keep quiet gaps from stealing
++                // a moving source's object. Elevation alters priority, never XYZ.
++                auto const release = std::exp(-static_cast<float>(samples.size())
++                    / (0.12f*static_cast<float>(device.mSampleRate)));
++                auto const onset = std::max(peak-voice.objectEnvelope, 0.0f);
++                voice.objectEnvelope = std::max(peak, voice.objectEnvelope*release);
++                auto const score = voice.objectGain * voice.objectFocus
++                    * (0.02f + std::min(voice.objectEnvelope + 0.35f*onset, 1.0f))
++                    * (1.0f + 0.45f*std::abs(voice.objectY)) * (dst && !retiring ? 1.4f : 1.0f);
++                if(active && (score > lowest->score || lowest->key == &voice))
++                    *lowest = {&voice,id,voice.objectX,voice.objectY,voice.objectZ,score,nullptr};
++
++                if(dst)
++                {
++                    auto const target = active ? voice.objectGain : 0.0f;
++                    auto const step = 1.0f / static_cast<float>(samples.size());
++                    for(auto i=0_uz; i<samples.size(); ++i)
++                    {
++                        auto const t = static_cast<float>(i+1)*step;
++                        // A stop fades to silence. Crossfading to the bed here would
++                        // briefly restart the sound through the speaker panner.
++                        auto const mix = !active ? voice.objectMix
++                            : std::lerp(voice.objectMix, retiring ? 0.0f : voice.objectFocus, t);
++                        dst[device.objectOffset+outPos+i] = samples[i] * mix
++                            * std::lerp(voice.previousGain, target, t);
++                        device.objectDry[i] = samples[i] * (1.0f-mix);
++                    }
++                    samples = std::span{device.objectDry}.first(samples.size());
++                }
++                voice.objectMix = (dst && active && !retiring) ? voice.objectFocus : 0.0f;
++                voice.previousGain = voice.objectGain;
++            }
++
+             if(voice.mFlags.test(VoiceFlag::HasHrtf))
+             {
+                 auto const targetGain = parms.Hrtf.Target.Gain
+@@ -1271,6 +1328,7 @@ void Voice::mix(State const vstate, ContextBase& context, nanoseconds const devi
+
+ void Voice::prepare(DeviceBase *device)
+ {
++    objectEnvelope = objectMix = previousGain = 0.0f;
+     /* Mono can need 2 mixing channels when panning is enabled, which can be
+      * done dynamically.
+      *
+diff --git a/core/voice.h b/core/voice.h
+index 99414be..de1ac7b 100644
+--- a/core/voice.h
++++ b/core/voice.h
+@@ -238,6 +238,8 @@ struct Voice {
+         std::span<FloatBufferLine> Buffer;
+     };
+     TargetData mDirect;
++    float objectX{}, objectY{}, objectZ{}, objectGain{}, objectMix{}, previousGain{};
++    float objectFocus{}, objectEnvelope{};
+     std::array<TargetData, MaxSendCount> mSend;
+
+     /* The first MaxResamplerPadding/2 elements are the sample history from the

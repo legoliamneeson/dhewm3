@@ -14,13 +14,11 @@ Existing RenoDX, shader copyright, and license notices are retained.
 ## Installing the Windows x64 package
 
 1. Enable **Use HDR** in Windows for the display on which the game will run.
-2. Back up existing files with the same names before copying the package into
-   the original Doom 3 installation folder (the folder containing `base/`).
-3. Copy **all** package files, including the x64 `base.dll`, `d3xp.dll`,
-   `SDL2.dll`, `OpenAL32.dll`, and `libcurl-4.dll`. Mixing these with the old
-   x86 files will not work. Doom 3 BFG Edition data is not supported.
-4. Run `Launch Native HDR.cmd`. Use `Launch RoE Native HDR.cmd` for
-   Resurrection of Evil, if its game data is installed.
+2. Extract the complete `dhewm3-spatial` folder beside the original game's
+   `base` directory. The x64 libraries stay together in their own directory.
+3. Choose the desired Windows spatial sound format before starting. See
+   README-Spatial.md for mix settings, diagnostics and the bed-only comparison.
+4. Run `Play.cmd` or `Play-RoE.cmd` for the installed expansion.
 5. Open **F10 → Video** to set display peak, scene white, HUD/menu white,
    and PsychoV35 controls. The default peak is 1000 nits and the default
    scene/UI white is 203 nits. Set the peak for your display.
